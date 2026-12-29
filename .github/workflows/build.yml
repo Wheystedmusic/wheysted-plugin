@@ -1,0 +1,57 @@
+name: Build plugin
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            os: macos-14
+            artifact: wheysted-plugin-macos
+          - name: Windows
+            os: windows-2022
+            artifact: wheysted-plugin-windows
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache JUCE download
+        uses: actions/cache@v4
+        with:
+          path: build/_deps
+          key: juce-8.0.10-${{ runner.os }}
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          # VST3 (both OSes), AU (macOS), Standalone (both)
+          find build -type d -name "*.vst3" -exec cp -R {} artifacts/ \; || true
+          find build -type d -name "*.component" -exec cp -R {} artifacts/ \; || true
+          find build -type d -name "*.app" -exec cp -R {} artifacts/ \; || true
+          find build -type f -name "*.exe" -exec cp {} artifacts/ \; || true
+          ls -la artifacts
+          test -n "$(ls -A artifacts)"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts
+          if-no-files-found: error
