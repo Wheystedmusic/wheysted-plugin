@@ -27,7 +27,7 @@ private:
     juce::TextButton tabButtons[3], modeButtons[2];
     juce::TextButton slotButtons[5], lockButtons[5];
     juce::TextButton generateButton, undoButton, redoButton, rootButton, browseButton;
-    juce::Slider pitchKnob, cmbKnob, subKnob, stretchKnob;
+    juce::Slider pitchKnob, cmbKnob, stretchKnob; // Sub Mono is on/off only (Kurt) - no knob/level
     juce::Slider adsrKnobs[4];
     juce::TextButton pitchOn, cmbOn, subOn, stretchOn;
     juce::Label statusLabel;
