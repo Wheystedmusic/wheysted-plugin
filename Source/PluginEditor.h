@@ -1,24 +1,38 @@
 #pragma once
-
 #include "PluginProcessor.h"
 
-// Placeholder gold/black editor: one rotary gain knob.
-// Real UI replaces this once Kurt's design references land.
-class WheystedPluginAudioProcessorEditor final : public juce::AudioProcessorEditor
+// ROIDED UI v16 layout: gold/black, Tron-blue waveforms, no slider.
+class RoidedAudioProcessorEditor final
+    : public juce::AudioProcessorEditor,
+      public juce::FileDragAndDropTarget,
+      public juce::DragAndDropContainer,
+      private juce::Timer
 {
 public:
-    explicit WheystedPluginAudioProcessorEditor (WheystedPluginAudioProcessor&);
-    ~WheystedPluginAudioProcessorEditor() override = default;
-
+    explicit RoidedAudioProcessorEditor (RoidedAudioProcessor&);
+    ~RoidedAudioProcessorEditor() override = default;
     void paint (juce::Graphics&) override;
     void resized() override;
+    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
+    void mouseDown (const juce::MouseEvent&) override;
+    void filesDropped (const juce::StringArray& files, int, int) override;
 
 private:
-    WheystedPluginAudioProcessor& processor;
+    void timerCallback() override;
+    void refreshLabels();
+    void setParam (const char* id, float normalised);
+    RoidedAudioProcessor& processor;
 
-    juce::Slider gainKnob;
-    juce::Label gainLabel;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> gainAttachment;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (WheystedPluginAudioProcessorEditor)
+    juce::TextButton bpmButton, presetPrev, presetNext, presetName;
+    juce::TextButton tabButtons[3], modeButtons[2];
+    juce::TextButton slotButtons[5], lockButtons[5];
+    juce::TextButton generateButton, undoButton, redoButton, rootButton, browseButton;
+    juce::Slider pitchKnob, cmbKnob, subKnob, stretchKnob;
+    juce::Slider adsrKnobs[4];
+    juce::TextButton pitchOn, cmbOn, subOn, stretchOn;
+    juce::Label statusLabel;
+    std::unique_ptr<juce::FileChooser> chooser;
+    int lastGeneration = -1;
+    juce::String lastStatus;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RoidedAudioProcessorEditor)
 };
