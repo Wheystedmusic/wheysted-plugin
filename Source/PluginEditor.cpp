@@ -130,7 +130,6 @@ RoidedAudioProcessorEditor::RoidedAudioProcessorEditor (RoidedAudioProcessor& p)
       addAndMakeVisible (s); };
     setupKnob (pitchKnob, "pitchHz", -500, 500);
     setupKnob (cmbKnob, "cmbFreq", 40, 4000);
-    setupKnob (subKnob, "sustain", 0, 100); // sub knob shows sustain-level placeholder value
     setupKnob (stretchKnob, "stretch", 25, 200);
     const char* adsrIds[4] = { "attack", "decay", "sustain", "release" };
     const double adsrHi[4] = { 500, 2000, 100, 2000 };
@@ -149,7 +148,9 @@ RoidedAudioProcessorEditor::RoidedAudioProcessorEditor (RoidedAudioProcessor& p)
     addBtn (undoButton, "UNDO", [this] { processor.undo(); refreshLabels(); repaint(); });
     addBtn (redoButton, "REDO", [this] { processor.redo(); refreshLabels(); repaint(); });
     addBtn (generateButton, "GENERATE NEW", [this] {
-        processor.generate (true); refreshLabels(); repaint(); });
+        processor.generate (true);
+        if (processor.hasSlot (0)) processor.selectSlot (0, true); // autoplay Bass 1 (Kurt)
+        refreshLabels(); repaint(); });
 
     statusLabel.setColour (juce::Label::textColourId, kCream);
     statusLabel.setJustificationType (juce::Justification::centredLeft);
@@ -202,6 +203,8 @@ void RoidedAudioProcessorEditor::refreshLabels()
     { styleButton (b, processor.apvts.getRawParameterValue (id)->load() > 0.5f); };
     fxState (pitchOn, "pitchOn"); fxState (cmbOn, "cmbOn");
     fxState (subOn, "subMonoOn"); fxState (stretchOn, "stretchOn");
+    subOn.setButtonText (processor.apvts.getRawParameterValue ("subMonoOn")->load() > 0.5f
+                             ? "SUB MONO <150Hz\nON" : "SUB MONO <150Hz\nOFF");
     styleButton (generateButton, true);
     undoButton.setEnabled (processor.canUndo());
     redoButton.setEnabled (processor.canRedo());
@@ -265,11 +268,10 @@ void RoidedAudioProcessorEditor::resized()
     // effects knobs bottom-left/center
     pitchKnob.setBounds (28, 590, 110, 110);
     cmbKnob.setBounds (150, 590, 110, 110);
-    subKnob.setBounds (272, 590, 110, 110);
     stretchKnob.setBounds (394, 590, 110, 110);
     pitchOn.setBounds (28, 706, 110, 26);
     cmbOn.setBounds (150, 706, 110, 26);
-    subOn.setBounds (272, 706, 110, 26);
+    subOn.setBounds (272, 590, 110, 142); // on/off only, occupies knob slot
     stretchOn.setBounds (394, 706, 110, 26);
     for (int i = 0; i < 4; ++i) adsrKnobs[i].setBounds (700 + i*92, 590, 92, 110);
     undoButton.setBounds (1080, 590, 80, 34);
