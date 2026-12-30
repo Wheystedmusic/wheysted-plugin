@@ -11,3 +11,5 @@ unlocked, drag big waveform out as normalized WAV, session recall.
 
 Build: cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --config Release
 CI: GitHub Actions macOS + Windows artifacts. Not released yet.
+
+Mac is first test target. Sub Mono is on/off only. GENERATE NEW autoplays Bass 1.
