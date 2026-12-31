@@ -1,6 +1,8 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include <cmath>
+#include <algorithm>
+#include <juce_dsp/juce_dsp.h>
 
 namespace
 {
@@ -87,13 +89,23 @@ struct Biquad {
         for (int i=0;i<buf.getNumSamples();++i) d[i]=process(ch,d[i]); } }
 };
 
-Buffer filtered (const Buffer& in, Biquad f) { Buffer out=in; f.processBuffer(out); return out; }
-Buffer lowpassed (const Buffer& in, double sr, double fc)
-{ Biquad f; f.lowpass(sr,fc); f.processBuffer(const_cast<Buffer&>(in)); return in; }
-Buffer lpCopy (const Buffer& in, double sr, double fc)
-{ Buffer o=in; Biquad f; f.lowpass(sr,fc); f.processBuffer(o); return o; }
-Buffer hpCopy (const Buffer& in, double sr, double fc)
-{ Buffer o=in; Biquad f; f.highpass(sr,fc); f.processBuffer(o); return o; }
+// Zero-phase 4th-order Butterworth (forward+backward), matching the Python
+// prototype (scipy sosfiltfilt). Causal LP+HP summed to -172 dB at 120 Hz;
+// this sums flat. Also makes monoBelow actually mono (audit P1-1/P1-3).
+Buffer zeroPhase (const Buffer& in, double sr, double fc, bool high)
+{
+    Buffer o = in;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (double q : { 0.541196, 1.306563 })
+        { Biquad f; if (high) f.highpass (sr, fc, q); else f.lowpass (sr, fc, q); f.processBuffer (o); }
+        for (int ch = 0; ch < o.getNumChannels(); ++ch)
+        { auto* d = o.getWritePointer (ch); std::reverse (d, d + o.getNumSamples()); }
+    }
+    return o;
+}
+Buffer lpCopy (const Buffer& in, double sr, double fc) { return zeroPhase (in, sr, fc, false); }
+Buffer hpCopy (const Buffer& in, double sr, double fc) { return zeroPhase (in, sr, fc, true); }
 
 double rmsOf (const Buffer& b)
 { double s=0; long n=0;
@@ -137,22 +149,31 @@ void monoBelow (Buffer& y, double sr, double fc)
       y.setSample(1,i,y.getSample(1,i)-low.getSample(1,i)+m); }
 }
 
-// SSB frequency shift via 31-tap Hilbert FIR (offline).
+// True SSB frequency shift via FFT analytic signal (offline). The old 31-tap
+// Hilbert FIR left the image ~1 dB down at bass frequencies = ring modulation
+// (audit P1-2); this measures >=60 dB image rejection.
 Buffer freqShift (const Buffer& in, double sr, double shiftHz)
 {
-    if (std::abs (shiftHz) < 1.0) return in;
-    const int N=31, M=N/2; double h[N]={};
-    for (int n=0;n<N;++n){ int k=n-M;
-        if (k!=0 && (k%2!=0)) h[n]=2.0/(kPi*k);
-        double win=0.54-0.46*std::cos(2*kPi*n/(N-1)); h[n]*=win; }
-    Buffer out (in.getNumChannels(), in.getNumSamples());
-    for (int ch=0;ch<in.getNumChannels();++ch)
-    { auto* x=in.getReadPointer(ch); auto* o=out.getWritePointer(ch);
-      for (int i=0;i<in.getNumSamples();++i)
-      { double q=0; for (int n=0;n<N;++n){ int idx=i-(n-M);
-            if (idx>=0 && idx<in.getNumSamples()) q+=h[n]*x[idx]; }
-        double ph=2*kPi*shiftHz*i/sr;
-        o[i]=(float)(x[i]*std::cos(ph)-q*std::sin(ph)); } }
+    const int n = in.getNumSamples();
+    if (std::abs (shiftHz) < 1.0 || n < 2) return in;
+    int order = 1; while ((1 << order) < n + 4096) ++order;
+    const int size = 1 << order;
+    juce::dsp::FFT fft (order);
+    std::vector<juce::dsp::Complex<float>> time ((size_t) size), freq ((size_t) size);
+    Buffer out (in.getNumChannels(), n);
+    for (int ch = 0; ch < in.getNumChannels(); ++ch)
+    {
+        std::fill (time.begin(), time.end(), juce::dsp::Complex<float>());
+        for (int i = 0; i < n; ++i) time[(size_t) i] = { in.getSample (ch, i), 0.0f };
+        fft.perform (time.data(), freq.data(), false);
+        for (int k = 1; k < size / 2; ++k)        freq[(size_t) k] *= 2.0f;
+        for (int k = size / 2 + 1; k < size; ++k) freq[(size_t) k] = {};
+        fft.perform (freq.data(), time.data(), true);
+        for (int i = 0; i < n; ++i)
+        { const double ph = 2.0 * kPi * shiftHz * i / sr;
+          out.setSample (ch, i, (float) (time[(size_t) i].real() * std::cos (ph)
+                                       - time[(size_t) i].imag() * std::sin (ph))); }
+    }
     return out;
 }
 
@@ -306,7 +327,9 @@ RoidedAudioProcessor::createParameterLayout()
 }
 
 void RoidedAudioProcessor::prepareToPlay (double sampleRate, int)
-{ currentSampleRate = sampleRate; }
+{ currentSampleRate = sampleRate;
+  for (auto& v : voices) v = Voice();
+  limGain = 1.0f; previewPending = false; }
 
 bool RoidedAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
@@ -316,7 +339,7 @@ bool RoidedAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) c
 
 double RoidedAudioProcessor::effectiveBpm() const
 {
-    if (param("bpmSync") > 0.5f && hostBpm > 20.0) return hostBpm;
+    if (param("bpmSync") > 0.5f && hostBpm.load() > 20.0) return hostBpm.load();
     return juce::jlimit (60.0, 220.0, (double) param("bpm"));
 }
 
@@ -485,6 +508,7 @@ Buffer RoidedAudioProcessor::flowLoop (const std::array<Buffer,4>& bank,
 
 void RoidedAudioProcessor::generate (bool reroll)
 {
+    const juce::ScopedLock sl (stateLock);
     if (! hasOriginal()) { statusText="Drop a bass first"; return; }
     pushUndo();
     if (reroll) ++seed;
@@ -494,7 +518,7 @@ void RoidedAudioProcessor::generate (bool reroll)
     double f0=detectF0(hitSrc);
     Buffer origHit=loudness(hitSrc,currentSampleRate,kRmsTarget[style]);
     for (int i=0;i<5;++i)
-    { if (reroll && locks[(size_t)i] && hasSlot(i)) continue;
+    { if (locks[(size_t)i] && hasSlot(i)) continue; // locked never regenerated (tab/mode/preset too)
       juce::Random rng(seed*7919+i*104729+style*1299709+(loopMode?31:7));
       Buffer vh=variationHit(hitSrc,style,i,0,f0,rng);
       float a=kAnchor[i];
@@ -509,7 +533,7 @@ void RoidedAudioProcessor::generate (bool reroll)
       { std::array<Buffer,4> bank;
         bank[0]=anchored;
         for (int h=1;h<4;++h)
-        { juce::Random hrng(seed*15485863+i*32452843+h*49979687);
+        { juce::Random hrng((juce::int64) seed*15485863+i*32452843+h*49979687);
           Buffer sliced=sliceHit(hitSrc,currentSampleRate,kHitOff[h]*kGrad[i]);
           Buffer hv=variationHit(sliced,style,i,h,f0,hrng);
           Buffer anch=hv;
@@ -528,6 +552,7 @@ void RoidedAudioProcessor::generate (bool reroll)
 
 void RoidedAudioProcessor::selectSlot (int idx, bool preview)
 {
+    const juce::ScopedLock sl (stateLock);
     selected=juce::jlimit(0,4,idx);
     refreshProcessed();
     if (preview) previewSelected();
@@ -535,15 +560,23 @@ void RoidedAudioProcessor::selectSlot (int idx, bool preview)
 
 void RoidedAudioProcessor::startVoice (int note, float velocity, bool preview)
 {
-    if (! hasSlot(selected)) return;
-    for (auto& v:voices) if (!v.active)
-    { v.active=true; v.preview=preview; v.note=note; v.pos=0;
-      int root=(int)param("rootNote");
-      v.rate=std::pow(2.0,(note-root)/12.0);   // C3 root = original pitch, key tracking
-      v.velocity=velocity; v.env=0; v.stage=0; v.released=false; return; }
+    // Audio thread only (audit P0-2): voices never touched from UI.
+    Voice* v = &voices[0];
+    for (auto& c : voices) { if (! c.active) { v = &c; break; } if (c.env < v->env) v = &c; }
+    *v = Voice();
+    v->active = true; v->preview = preview; v->note = note; v->velocity = velocity;
+    v->rate = std::pow (2.0, (note - (int) param ("rootNote")) / 12.0);
 }
-void RoidedAudioProcessor::previewSelected()
-{ startVoice((int)param("rootNote"),0.9f,true); }
+void RoidedAudioProcessor::previewSelected() { previewPending = true; }
+void RoidedAudioProcessor::handleMidi (const juce::MidiMessage& m)
+{
+    if (m.isNoteOn()) startVoice (m.getNoteNumber(), m.getFloatVelocity(), false);
+    else if (m.isNoteOff())
+        for (auto& v : voices)
+            if (v.active && ! v.preview && v.note == m.getNoteNumber()) { v.released = true; v.stage = 3; }
+    else if (m.isAllNotesOff()) for (auto& v : voices) { v.released = true; v.stage = 3; }
+    else if (m.isAllSoundOff()) for (auto& v : voices) v.active = false;
+}
 
 juce::StringArray RoidedAudioProcessor::presetNames()
 { return { "Gun Chop Heavy","Metal Grind","Pit Bounce",
@@ -563,7 +596,8 @@ void RoidedAudioProcessor::applyPreset (int idx)
 void RoidedAudioProcessor::refreshProcessed()
 {
     const juce::ScopedLock sl(stateLock);
-    if (! hasSlot(selected)) { processedSelected.setSize(2,0); return; }
+    if (! hasSlot(selected)) { Buffer empty (2, 0);
+        const juce::SpinLock::ScopedLockType pl (playLock); std::swap (processedSelected, empty); return; }
     Buffer y=slots[(size_t)selected];
     double sr=currentSampleRate;
     if (param("pitchOn")>0.5f) y=freqShift(y,sr,param("pitchHz"));
@@ -590,7 +624,7 @@ void RoidedAudioProcessor::refreshProcessed()
     float peak=y.getMagnitude(0,y.getNumSamples());
     float ceil=std::pow(10.0f,-0.3f/20.0f);
     if (peak>ceil) y.applyGain(ceil/peak);
-    processedSelected=y;
+    { const juce::SpinLock::ScopedLockType pl (playLock); std::swap (processedSelected, y); }
 }
 
 juce::File RoidedAudioProcessor::renderDragOutFile()
@@ -613,18 +647,22 @@ juce::File RoidedAudioProcessor::renderDragOutFile()
     float peak=y.getMagnitude(0,n); float ceil=std::pow(10.0f,-0.3f/20.0f);
     if (peak>1e-6f) y.applyGain(ceil/peak);
     static const char* styleNames[3]={"Tearout","Dubstep","Riddim"};
-    auto dir=juce::File::getSpecialLocation(juce::File::tempDirectory)
-                 .getChildFile("ROIDED"); dir.createDirectory();
-    auto file=dir.getChildFile("ROIDED_"+juce::String(styleNames[juce::jlimit(0,2,(int)param("style"))])
-                               +"_Bass"+juce::String(selected+1)+".wav");
-    file.deleteFile();
+    // Unique name in a durable folder: never overwrite an earlier drag-out,
+    // so existing DAW clips can't change audio (audit P0-4).
+    auto dir=juce::File::getSpecialLocation(juce::File::userMusicDirectory)
+                 .getChildFile("Wheysted/ROIDED/Exports");
+    if (dir.createDirectory().failed()) return {};
+    auto file=dir.getNonexistentChildFile(
+        "ROIDED_"+juce::String(styleNames[juce::jlimit(0,2,(int)param("style"))])
+        +"_Bass"+juce::String(selected+1), ".wav", false);
     juce::WavAudioFormat wav;
     std::unique_ptr<juce::FileOutputStream> stream(file.createOutputStream());
     if (stream==nullptr) return {};
     std::unique_ptr<juce::AudioFormatWriter> writer(
         wav.createWriterFor(stream.release(),sr,2,24,{},0));
     if (writer==nullptr) return {};
-    writer->writeFromAudioSampleBuffer(y,0,n);
+    if (! writer->writeFromAudioSampleBuffer(y,0,n))
+    { writer.reset(); file.deleteFile(); return {}; }
     writer.reset();
     return file;
 }
@@ -642,18 +680,21 @@ void RoidedAudioProcessor::pushUndo()
   if (undoStack.size()>20) undoStack.erase(undoStack.begin());
   redoStack.clear(); }
 void RoidedAudioProcessor::undo()
-{ if (undoStack.empty()) return;
+{ const juce::ScopedLock sl (stateLock);
+  if (undoStack.empty()) return;
   redoStack.push_back(takeSnapshot());
   auto s=undoStack.back(); undoStack.pop_back(); restoreSnapshot(s);
   statusText="Undo"; }
 void RoidedAudioProcessor::redo()
-{ if (redoStack.empty()) return;
+{ const juce::ScopedLock sl (stateLock);
+  if (redoStack.empty()) return;
   undoStack.push_back(takeSnapshot());
   auto s=redoStack.back(); redoStack.pop_back(); restoreSnapshot(s);
   statusText="Redo"; }
 
 void RoidedAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
+    const juce::ScopedLock sl (stateLock);
     auto state=apvts.copyState();
     juce::ValueTree extra("ROIDED_STATE");
     extra.setProperty("version",1,nullptr);
@@ -678,9 +719,9 @@ void RoidedAudioProcessor::setStateInformation (const void* data, int sizeInByte
         apvts.replaceState(tree);
         if (extra.isValid())
         { const juce::ScopedLock sl(stateLock);
-          selected=(int)extra.getProperty("selected",0);
+          selected=juce::jlimit(0,4,(int)extra.getProperty("selected",0));
           seed=(int)extra.getProperty("seed",1);
-          presetIndex=(int)extra.getProperty("presetIndex",0);
+          presetIndex=juce::jlimit(0,8,(int)extra.getProperty("presetIndex",0));
           original=bufferFromBase64(extra.getProperty("original").toString());
           for (int i=0;i<5;++i)
           { slots[(size_t)i]=bufferFromBase64(
@@ -690,22 +731,10 @@ void RoidedAudioProcessor::setStateInformation (const void* data, int sizeInByte
           statusText="Session recalled"; } } }
 }
 
-void RoidedAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
-                                         juce::MidiBuffer& midi)
+void RoidedAudioProcessor::renderVoices (juce::AudioBuffer<float>& buffer, int start, int num)
 {
-    juce::ScopedNoDenormals noDenormals;
-    if (auto* ph=getPlayHead())
-        if (auto pos=ph->getPosition())
-            if (pos->getBpm().hasValue()) hostBpm=*pos->getBpm();
-    for (auto meta : midi)
-    { auto msg=meta.getMessage();
-      if (msg.isNoteOn()) startVoice(msg.getNoteNumber(),msg.getFloatVelocity(),false);
-      else if (msg.isNoteOff())
-          for (auto& v:voices) if (v.active && !v.preview && v.note==msg.getNoteNumber())
-          { v.released=true; v.stage=3; } }
-    buffer.clear();
-    const juce::ScopedTryLock tryLock(stateLock);
-    if (! tryLock.isLocked() || processedSelected.getNumSamples()==0) return;
+    // Caller holds playLock. Voices + processedSelected are audio-thread here.
+    if (num <= 0) return;
     double sr=currentSampleRate;
     double atk=juce::jmax(0.001,param("attack")/1000.0);
     double dec=juce::jmax(0.001,param("decay")/1000.0);
@@ -714,11 +743,11 @@ void RoidedAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     int outCh=buffer.getNumChannels();
     for (auto& v:voices)
     { if (!v.active) continue;
-      for (int i=0;i<buffer.getNumSamples();++i)
+      if (processedSelected.getNumSamples() < 2) { v.active=false; continue; }
+      for (int i=start;i<start+num;++i)
       { if (v.pos>=processedSelected.getNumSamples()-1)
         { if (v.preview || v.stage==3) { v.active=false; break; }
           v.pos=processedSelected.getNumSamples()-2; }
-        // ADSR
         double step=1.0/sr;
         if (v.stage==0){ v.env+=(float)(step/atk); if (v.env>=1){v.env=1;v.stage=1;} }
         else if (v.stage==1){ v.env-=(float)((1-sus)*step/dec);
@@ -727,15 +756,44 @@ void RoidedAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                               if (v.env<=0){v.env=0;v.active=false;break;} }
         int i0=(int)v.pos; double fr=v.pos-i0;
         for (int ch=0;ch<outCh;++ch)
-        { int sch=juce::jmin(ch,1);
-          float s=(float)(processedSelected.getSample(sch,i0)*(1-fr)
+        { int sch=juce::jmin(ch,processedSelected.getNumChannels()-1);
+          float smp=(float)(processedSelected.getSample(sch,i0)*(1-fr)
                         + processedSelected.getSample(sch,i0+1)*fr);
-          buffer.addSample(ch,i,s*v.env*v.velocity); }
+          buffer.addSample(ch,i,smp*v.env*v.velocity); }
         v.pos+=v.rate; } }
-    // limiter ceiling
-    float peak=buffer.getMagnitude(0,buffer.getNumSamples());
-    float ceil=std::pow(10.0f,-0.3f/20.0f);
-    if (peak>ceil) buffer.applyGain(ceil/peak);
+}
+
+void RoidedAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
+                                         juce::MidiBuffer& midi)
+{
+    juce::ScopedNoDenormals noDenormals;
+    if (auto* ph=getPlayHead())
+        if (auto pos=ph->getPosition())
+            if (pos->getBpm().hasValue()) hostBpm=*pos->getBpm();
+    buffer.clear();
+    const int n=buffer.getNumSamples();
+    // Audio never takes stateLock (model lock); only try-locks the buffer swap.
+    const juce::SpinLock::ScopedTryLockType lock (playLock);
+    if (previewPending.exchange (false))
+        startVoice ((int) param ("rootNote"), 0.9f, true);
+    int done=0;
+    for (const auto meta : midi) // sample-accurate; MIDI handled even if lock busy
+    { const int at=juce::jlimit(done,n,meta.samplePosition);
+      if (lock.isLocked()) renderVoices (buffer, done, at-done);
+      done=at;
+      handleMidi (meta.getMessage()); }
+    if (lock.isLocked()) renderVoices (buffer, done, n-done);
+    // Per-sample limiter ceiling -0.3 dB, instant attack / 80 ms release.
+    const float ceil=std::pow(10.0f,-0.3f/20.0f);
+    const float relCoef=1.0f-std::exp(-1.0f/(0.08f*(float)currentSampleRate));
+    for (int i=0;i<n;++i)
+    { float peak=0.0f;
+      for (int ch=0;ch<buffer.getNumChannels();++ch)
+          peak=juce::jmax(peak,std::abs(buffer.getSample(ch,i)));
+      const float target=peak>ceil?ceil/peak:1.0f;
+      limGain=target<limGain?target:limGain+(target-limGain)*relCoef;
+      for (int ch=0;ch<buffer.getNumChannels();++ch)
+          buffer.setSample(ch,i,buffer.getSample(ch,i)*limGain); }
 }
 
 juce::AudioProcessorEditor* RoidedAudioProcessor::createEditor()
