@@ -42,12 +42,26 @@ jobs:
         run: |
           mkdir -p artifacts
           # VST3 (both OSes), AU (macOS), Standalone (both)
-          find build -type d -name "*.vst3" -exec cp -R {} artifacts/ \; || true
-          find build -type d -name "*.component" -exec cp -R {} artifacts/ \; || true
-          find build -type d -name "*.app" -exec cp -R {} artifacts/ \; || true
-          find build -type f -name "*.exe" -exec cp {} artifacts/ \; || true
+          find build/ROIDED_artefacts -type d -name "*.vst3" -exec cp -R {} artifacts/ \; || true
+          find build/ROIDED_artefacts -type d -name "*.component" -exec cp -R {} artifacts/ \; || true
+          find build/ROIDED_artefacts -type d -name "*.app" -exec cp -R {} artifacts/ \; || true
+          find build/ROIDED_artefacts -type f -name "*.exe" -exec cp {} artifacts/ \; || true
           ls -la artifacts
           test -n "$(ls -A artifacts)"
+
+      # upload-artifact strips Unix executable permissions, so Mac bundles
+      # must be zipped (ditto) first or they won't load (audit P0-1).
+      - name: Sign ad hoc and zip (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd artifacts
+          shopt -s nullglob
+          for b in *.vst3 *.component *.app; do codesign --force --deep -s - "$b"; done
+          mkdir ../pkg
+          for b in *.vst3 *.component *.app; do ditto -c -k --keepParent "$b" "../pkg/$b.zip"; done
+          rm -rf ./* && mv ../pkg/* .
+          ls -la
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
