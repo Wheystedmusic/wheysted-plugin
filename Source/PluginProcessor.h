@@ -37,7 +37,7 @@ public:
     void generate (bool reroll);
     void selectSlot (int idx, bool preview);
     void previewSelected();
-    void toggleLock (int idx) { if (juce::isPositiveAndBelow (idx, 5)) locks[(size_t) idx] = ! locks[(size_t) idx]; }
+    void toggleLock (int idx) { const juce::ScopedLock sl (stateLock); if (juce::isPositiveAndBelow (idx, 5)) locks[(size_t) idx] = ! locks[(size_t) idx]; }
     bool isLocked (int idx) const { return juce::isPositiveAndBelow (idx, 5) && locks[(size_t) idx]; }
     void undo(); void redo();
     bool canUndo() const { return ! undoStack.empty(); }
@@ -55,7 +55,7 @@ public:
     bool hasSlot (int i) const { return getSlot (i).getNumSamples() > 0; }
     int getSelected() const { return selected; }
     double getSampleRateHz() const { return currentSampleRate; }
-    double getHostBpm() const { return hostBpm; }
+    double getHostBpm() const { return hostBpm.load(); }
     double effectiveBpm() const;
     juce::String statusText;
     juce::AudioProcessorValueTreeState apvts;
@@ -84,9 +84,12 @@ private:
     std::array<bool, 5> locks {};
     juce::AudioBuffer<float> processedSelected;
     int selected = 0; int seed = 1; int presetIndex = 0;
-    double currentSampleRate = 44100.0; double hostBpm = 0.0;
+    double currentSampleRate = 44100.0; std::atomic<double> hostBpm { 0.0 };
+    juce::SpinLock playLock; // guards processedSelected swap only; audio try-locks it
+    std::atomic<bool> previewPending { false };
+    float limGain = 1.0f; // audio thread only
     juce::AudioFormatManager formatManager;
-    juce::CriticalSection stateLock;
+    mutable juce::CriticalSection stateLock;
     std::vector<Snapshot> undoStack, redoStack;
     struct Voice {
         bool active = false; bool preview = false;
@@ -94,6 +97,8 @@ private:
         float env = 0.0f; int stage = 0; bool released = false;
     };
     std::array<Voice, 16> voices;
-    void startVoice (int note, float velocity, bool preview);
+    void startVoice (int note, float velocity, bool preview); // audio thread only
+    void handleMidi (const juce::MidiMessage& m); // audio thread only
+    void renderVoices (juce::AudioBuffer<float>& buffer, int start, int num);
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (RoidedAudioProcessor)
 };
