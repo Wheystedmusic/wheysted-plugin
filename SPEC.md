@@ -158,3 +158,10 @@ New flows on BPM 150 grid, each style weighted to RESEARCH_BASS_STYLES.md DNA; c
 - Local syntax validation passed against JUCE 8.0.10 headers; full local build blocked (Linux VM missing X11 dev libs). GitHub Actions Mac/Windows is the build gate.
 
 - Kurt 2026-12-30: Mac first test target; Sub Mono on/off only (no level knob); GENERATE NEW autoplays Bass 1.
+
+## Claude audit fixes (Dec 30, ROIDED_AUDIT.md)
+- P0-1 CI: Mac bundles ad-hoc signed + ditto-zipped in workflow before upload-artifact (permissions preserved); collect from build/ROIDED_artefacts; runner macos-15-intel synced local/remote.
+- P0-2 threading: stateLock = model only (never audio); playLock SpinLock guards processedSelected swap, audio try-locks; voices audio-thread only, preview via atomic flag, hostBpm atomic, sample-accurate MIDI + All Notes/Sound Off, per-sample limiter.
+- P0-3 locked slots never regenerated (tab/mode/preset/load included, not just reroll).
+- P0-4 drag-out exports unique filenames in ~/Music/Wheysted/ROIDED/Exports, never overwrite.
+- DSP toward Python (SOUND CHANGE - Kurt ear check before keeping): zero-phase 4th-order Butterworth LP/HP (crossover flat at 120Hz, Sub Mono actually mono), FFT analytic SSB freq shift (was ring-mod-like Hilbert FIR).
